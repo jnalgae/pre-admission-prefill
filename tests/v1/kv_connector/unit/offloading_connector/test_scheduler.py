@@ -2579,6 +2579,35 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
     assert req_status.transfer_jobs == pending_store_jobs
 
 
+def test_tail_blocks_freed_flushes_stores_and_restarts_block_list(request_runner):
+    """A request that gives back tail blocks without a preemption: its in-flight
+    stores are flushed by this step, before the blocks can be overwritten, and
+    its block list starts over, as its next output carries all its blocks."""
+    block_size = 4
+    tokens_per_chunk = block_size * 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=True,
+        blocks_per_chunk=3,
+    )
+    runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
+    runner.manager.prepare_store.side_effect = lambda keys, req_context: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[0], complete_transfers=False)
+
+    req_status = runner.connector_scheduler._req_status["0"]
+    pending = set(req_status.transfer_jobs)
+    assert pending
+    assert req_status.group_states[0].block_ids
+
+    runner.scheduler.connector.on_tail_blocks_freed(runner.scheduler.requests["0"])
+    assert req_status.group_states[0].block_ids == []
+    meta = runner.scheduler.schedule().kv_connector_metadata
+    assert pending <= meta.jobs_to_flush
+
+
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_swa_alignment_skip(request_runner, async_scheduling: bool):
     """SWA blocks unreachable by the load path are skipped during store.

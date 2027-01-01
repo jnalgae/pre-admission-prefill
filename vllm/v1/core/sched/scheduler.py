@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -52,6 +53,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.shadow_prefill import ShadowPrefill, append_log
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import (
@@ -77,6 +79,9 @@ logger = init_logger(__name__)
 
 
 class Scheduler(SchedulerInterface):
+    # Set if VLLM_RESEARCH_SHADOW=1.
+    shadow_prefill: ShadowPrefill | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -331,6 +336,9 @@ class Scheduler(SchedulerInterface):
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
+        if os.environ.get("VLLM_RESEARCH_SHADOW") == "1":
+            self.shadow_prefill = ShadowPrefill(self)
+        self._preemption_log_path = os.environ.get("VLLM_PREEMPTION_LOG")
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -607,6 +615,10 @@ class Scheduler(SchedulerInterface):
             throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
 
+        shadow_prefill = self.shadow_prefill
+        if shadow_prefill is not None:
+            shadow_prefill.begin_step()
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -723,9 +735,19 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            new_blocks = None
+            if shadow_prefill is not None and request is shadow_prefill.shadow:
+                new_blocks, num_new_tokens = shadow_prefill.advance(
+                    num_new_tokens, num_scheduled_tokens, scheduled_timestamp
+                )
+                if new_blocks is None:
+                    # It never preempts anyone to advance.
+                    req_index += 1
+                    continue
+
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
-                while True:
+                while new_blocks is None:
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
@@ -743,8 +765,15 @@ class Scheduler(SchedulerInterface):
                         break
 
                     # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
+                    if shadow_prefill is not None and shadow_prefill.give_back_tail(
+                        request, num_new_tokens, num_scheduled_tokens
+                    ):
+                        continue
+
+                    # Preempt the shadow, if any, or the lowest-priority request.
+                    if shadow_prefill is not None and shadow_prefill.shadow is not None:
+                        preempted_req = shadow_prefill.shadow
+                    elif self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(
                             self.running,
                             key=lambda r: (r.priority, r.arrival_time),
@@ -754,17 +783,30 @@ class Scheduler(SchedulerInterface):
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
+                        if (
+                            shadow_prefill is not None
+                            and preempted_req is shadow_prefill.shadow
+                        ):
+                            shadow_prefill.stop_shadow()
                         break
 
-                    if self.policy == SchedulingPolicy.PRIORITY:
+                    if (
+                        self.policy == SchedulingPolicy.PRIORITY
+                        or preempted_req is not self.running[-1]
+                    ):
                         victim_index = self.running.index(preempted_req)
                         del self.running[victim_index]
                         if victim_index < req_index:
                             req_index -= 1
 
-                        if preempted_req in scheduled_running_reqs:
+                        scheduled_reqs = (
+                            scheduled_resumed_reqs
+                            if preempted_req in scheduled_resumed_reqs
+                            else scheduled_running_reqs
+                        )
+                        if preempted_req in scheduled_reqs:
                             preempted_req_id = preempted_req.request_id
-                            scheduled_running_reqs.remove(preempted_req)
+                            scheduled_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
                             input_budget += restored + draft_slots
@@ -788,6 +830,8 @@ class Scheduler(SchedulerInterface):
                         preempted_req,
                         scheduled_timestamp,
                         drop_stale_output=self.requires_kv_delivery,
+                        trigger=request,
+                        trigger_num_new_tokens=num_new_tokens,
                     )
                     preempted_reqs.append(preempted_req)
                     if preempted_req == request:
@@ -799,9 +843,16 @@ class Scheduler(SchedulerInterface):
                 break
 
             # Schedule the request.
-            scheduled_running_reqs.append(request)
-            prefill_scheduled |= request.is_prefill_chunk
             request_id = request.request_id
+            if request.shadow.resend_blocks:
+                # The worker still has the tail blocks this request gave back:
+                # like for a resumed request, send all blocks to replace its list.
+                request.shadow.resend_blocks = False
+                scheduled_resumed_reqs.append(request)
+                new_blocks = self.kv_cache_manager.get_blocks(request_id)
+            else:
+                scheduled_running_reqs.append(request)
+            prefill_scheduled |= request.is_prefill_chunk
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
@@ -846,13 +897,17 @@ class Scheduler(SchedulerInterface):
         if self.lora_config:
             scheduled_loras = set(
                 req.lora_request.lora_int_id
-                for req in scheduled_running_reqs
+                for req in itertools.chain(
+                    scheduled_running_reqs, scheduled_resumed_reqs
+                )
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+            if shadow_prefill is not None:
+                shadow_prefill.begin_admission()
             step_skipped_waiting = create_request_queue(self.policy)
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
@@ -870,6 +925,16 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
+                if shadow_prefill is not None and shadow_prefill.is_loading(request):
+                    # A head loading before admission still holds the queue.
+                    if (
+                        shadow_prefill.holder is not None
+                        or not shadow_prefill.hold_queue(request)
+                    ):
+                        break
+                    self._step_past(request_queue, step_skipped_waiting)
+                    continue
+
                 # try to promote blocked statuses while traversing skipped queue.
                 if self._is_blocked_waiting_status(
                     request.status
@@ -879,9 +944,11 @@ class Scheduler(SchedulerInterface):
                             "%s is still in WAITING_FOR_REMOTE_KVS state.",
                             request_id,
                         )
-                    request_queue.pop_request()
-                    step_skipped_waiting.prepend_request(request)
+                    self._step_past(request_queue, step_skipped_waiting)
                     continue
+
+                if shadow_prefill is not None and not shadow_prefill.may_try(request):
+                    break
 
                 if (
                     request.num_stale_output_tokens > 0
@@ -890,8 +957,7 @@ class Scheduler(SchedulerInterface):
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
                     # It drains within the pipeline depth.
-                    request_queue.pop_request()
-                    step_skipped_waiting.prepend_request(request)
+                    self._step_past(request_queue, step_skipped_waiting)
                     continue
 
                 # Check that adding the request still respects the max_loras
@@ -905,8 +971,7 @@ class Scheduler(SchedulerInterface):
                     )
                 ):
                     # Scheduling would exceed max_loras, skip.
-                    request_queue.pop_request()
-                    step_skipped_waiting.prepend_request(request)
+                    self._step_past(request_queue, step_skipped_waiting)
                     continue
 
                 num_external_computed_tokens = 0
@@ -943,8 +1008,7 @@ class Scheduler(SchedulerInterface):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
-                            request_queue.pop_request()
-                            step_skipped_waiting.prepend_request(request)
+                            self._step_past(request_queue, step_skipped_waiting)
                             continue
 
                         if partial_tail and ext_tokens > partial_tail:
@@ -992,8 +1056,7 @@ class Scheduler(SchedulerInterface):
 
                     # Skip request with pending mm encoding prefetches
                     if self._ec_transfer_pending(request, num_computed_tokens):
-                        request_queue.pop_request()
-                        step_skipped_waiting.prepend_request(request)
+                        self._step_past(request_queue, step_skipped_waiting)
                         continue
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
@@ -1014,9 +1077,19 @@ class Scheduler(SchedulerInterface):
                     num_computed_tokens = request.num_computed_tokens
 
                     if self._ec_transfer_pending(request, num_computed_tokens):
-                        request_queue.pop_request()
-                        step_skipped_waiting.prepend_request(request)
+                        self._step_past(request_queue, step_skipped_waiting)
                         continue
+
+                    if shadow_prefill is not None:
+                        ext_tokens = shadow_prefill.lookup_next_piece(request)
+                        if ext_tokens is None:
+                            if not shadow_prefill.hold_queue(request):
+                                break
+                            self._step_past(request_queue, step_skipped_waiting)
+                            continue
+                        load_kv_async = ext_tokens > 0
+                        num_external_computed_tokens = ext_tokens
+                        num_computed_tokens += ext_tokens
 
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
@@ -1156,19 +1229,51 @@ class Scheduler(SchedulerInterface):
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
 
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
+                cache_hits: dict[str, Any] = dict(
                     num_new_computed_tokens=num_new_local_computed_tokens,
                     new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
                     num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
                 )
+                may_admit = True
+                if shadow_prefill is not None:
+                    may_admit, reserved_blocks = shadow_prefill.check_admission(
+                        request, reserved_blocks, num_scheduled_tokens, cache_hits
+                    )
+
+                new_blocks = None
+                if may_admit:
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_new_tokens,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        delay_cache_blocks=load_kv_async,
+                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                        reserved_blocks=reserved_blocks,
+                        has_scheduled_reqs=bool(self.running),
+                        **cache_hits,
+                    )
+
+                # Set if the request starts without being admitted.
+                early_start = None
+                if new_blocks is None and shadow_prefill is not None:
+                    early_start = shadow_prefill.start_early(
+                        request,
+                        num_new_tokens,
+                        num_computed_tokens,
+                        load_kv_async,
+                        num_scheduled_tokens,
+                        scheduled_timestamp,
+                        cache_hits,
+                    )
+                if early_start is not None:
+                    new_blocks = early_start.blocks
+                    num_new_tokens = early_start.num_new_tokens
+                    num_computed_tokens += (
+                        early_start.num_external_tokens - num_external_computed_tokens
+                    )
+                    num_external_computed_tokens = early_start.num_external_tokens
+                    connector_prefix_cache_hits = num_external_computed_tokens
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
@@ -1177,6 +1282,11 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    if shadow_prefill is not None and shadow_prefill.hold_blocked_head(
+                        request
+                    ):
+                        self._step_past(request_queue, step_skipped_waiting)
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1206,6 +1316,8 @@ class Scheduler(SchedulerInterface):
                     )
 
                 request = request_queue.pop_request()
+                if shadow_prefill is not None:
+                    shadow_prefill.on_allocated(request)
                 if load_kv_async:
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
@@ -1225,24 +1337,42 @@ class Scheduler(SchedulerInterface):
                     # _update_waiting_for_remote_kv will then cache
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
-                    self._inflight_prefills.add(request)
+                    # A load before admission reserves nothing for the rest.
+                    if early_start is None:
+                        self._inflight_prefills.add(request)
+                    if shadow_prefill is not None:
+                        shadow_prefill.on_load_started(
+                            request, admitted=early_start is None
+                        )
                     if self.needs_kv_cache_zeroing:
                         # Skip zeroing of the blocks the async load will
                         # overwrite; the zeroing could race the write.
                         self._skip_zero_block_ids.update(
                             self.kv_cache_manager.get_zeroing_block_ids_in_range(
                                 request.request_id,
-                                num_new_local_computed_tokens,
+                                num_computed_tokens - num_external_computed_tokens,
                                 num_computed_tokens,
                             )
                         )
+                    if early_start is not None:
+                        assert shadow_prefill is not None
+                        if not shadow_prefill.hold_queue(request):
+                            break
                     continue
 
-                self.running.append(request)
+                if shadow_prefill is not None and shadow_prefill.shadow is not None:
+                    # Keep the shadow last, so that its prefill does not starve
+                    # an admitted request once it is promoted.
+                    self.running.insert(
+                        self.running.index(shadow_prefill.shadow), request
+                    )
+                else:
+                    self.running.append(request)
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
-                if self.log_stats:
+                # A shadow is only admitted once promoted.
+                if self.log_stats and early_start is None:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
                     )
@@ -1269,7 +1399,10 @@ class Scheduler(SchedulerInterface):
                         -1
                     ] * self.num_spec_tokens
                 # Only track requests that will still be prefilling after this chunk.
-                if num_computed_tokens + num_new_tokens < request.num_tokens:
+                if (
+                    num_computed_tokens + num_new_tokens < request.num_tokens
+                    and early_start is None
+                ):
                     self._inflight_prefills.add(request)
                 # Encoder-related.
                 if encoder_inputs_to_schedule:
@@ -1286,6 +1419,17 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.allocate(request, i)
                         if self.ec_connector is not None:
                             self.ec_connector.update_state_after_alloc(request, i)
+
+                if early_start is not None:
+                    assert shadow_prefill is not None
+                    if not shadow_prefill.on_shadow_started(
+                        request,
+                        gpu_hit_tokens=num_new_local_computed_tokens,
+                        chunk=num_new_tokens,
+                    ):
+                        break
+                elif shadow_prefill is not None:
+                    shadow_prefill.on_admitted(request)
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_waiting:
@@ -1474,8 +1618,48 @@ class Scheduler(SchedulerInterface):
 
         return new_block_ids_to_zero or None
 
+    def _step_past(self, request_queue: RequestQueue, skipped: RequestQueue) -> None:
+        """Skip the first request of `request_queue` in this step."""
+        request = request_queue.pop_request()
+        skipped.prepend_request(request)
+        if self.shadow_prefill is not None:
+            self.shadow_prefill.on_step_past(request)
+
+    def _num_request_blocks(self, request_id: str) -> int:
+        blocks = self.kv_cache_manager.get_blocks(request_id).blocks
+        return sum(len(group) for group in blocks)
+
+    def _log_preemption(
+        self, request: Request, trigger: Request | None, trigger_num_new_tokens: int
+    ) -> None:
+        """Log a preemption, or the shadow giving way, to VLLM_PREEMPTION_LOG."""
+        if not self._preemption_log_path:
+            return
+        shadow_prefill = self.shadow_prefill
+        record = {
+            "request_id": request.request_id,
+            "victim_blocks": self._num_request_blocks(request.request_id),
+            "victim_num_computed_tokens": request.num_computed_tokens,
+            "num_free_blocks": self.kv_cache_manager.block_pool.get_num_free_blocks(),
+            "num_running": len(self.running),
+            "shadow": shadow_prefill is not None and request is shadow_prefill.shadow,
+        }
+        if trigger is not None:
+            record.update(
+                trigger_request_id=trigger.request_id,
+                trigger_num_computed_tokens=trigger.num_computed_tokens,
+                trigger_num_prompt_tokens=trigger.num_prompt_tokens,
+                trigger_num_new_tokens=trigger_num_new_tokens,
+            )
+        append_log(self._preemption_log_path, record)
+
     def _preempt_request(
-        self, request: Request, timestamp: float, drop_stale_output: bool = False
+        self,
+        request: Request,
+        timestamp: float,
+        drop_stale_output: bool = False,
+        trigger: Request | None = None,
+        trigger_num_new_tokens: int = 0,
     ) -> None:
         """Preempt a request and put it back to the waiting queue.
 
@@ -1486,15 +1670,23 @@ class Scheduler(SchedulerInterface):
         by reset_prefix_cache, whose same-step resume would otherwise deliver
         tokens out of order, and for connectors with a pending KV hand-off,
         which the preemption's block free would leave without valid KV.
+        trigger, trigger_num_new_tokens: the request whose allocation needs the
+        blocks, for the log.
         """
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        self._log_preemption(request, trigger, trigger_num_new_tokens)
+        was_shadow = False
+        if self.shadow_prefill is not None:
+            was_shadow = request is self.shadow_prefill.shadow
+            self.shadow_prefill.on_preempt(request)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
+        request.shadow.resend_blocks = False
         if request.spec_token_ids:
             request.spec_token_ids = []
         # Async scheduling: mark all in-flight output as stale. Its tokens are
@@ -1509,9 +1701,10 @@ class Scheduler(SchedulerInterface):
         )
         request.num_stale_output_tokens = request.num_in_flight_tokens
         request.num_output_placeholders = 0
-        request.num_preemptions += 1
-        if self.log_stats:
-            request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
+        if not was_shadow:
+            request.num_preemptions += 1
+            if self.log_stats:
+                request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
         # Put the request back to the waiting queue.
         self.waiting.prepend_request(request)
@@ -2035,6 +2228,8 @@ class Scheduler(SchedulerInterface):
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
                 )
+                if self.shadow_prefill is not None:
+                    self.shadow_prefill.on_output(request)
             elif request.pooling_params and pooler_output is not None:
                 # Pooling stops as soon as there is output.
                 request.status = RequestStatus.FINISHED_STOPPED
@@ -2484,6 +2679,8 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            if self.shadow_prefill is not None:
+                self.shadow_prefill.on_add(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
@@ -2563,6 +2760,8 @@ class Scheduler(SchedulerInterface):
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
 
+        if self.shadow_prefill is not None:
+            self.shadow_prefill.on_finish(request)
         self._inflight_prefills.discard(request)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
@@ -2895,9 +3094,10 @@ class Scheduler(SchedulerInterface):
             )
         return delay_free or partial_tail_delay, kv_xfer_params
 
-    def _request_remaining_blocks(self, request: Request) -> int:
-        """Blocks `request` still needs to allocate to hold its full sequence."""
-        full_num_tokens = min(request.num_tokens, self.max_model_len)
+    def _request_remaining_blocks(self, request: Request, extra_tokens: int = 0) -> int:
+        """Blocks `request` still needs to allocate to hold its full sequence,
+        plus `extra_tokens`."""
+        full_num_tokens = min(request.num_tokens + extra_tokens, self.max_model_len)
         return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
             num_tokens=full_num_tokens,
@@ -2970,6 +3170,8 @@ class Scheduler(SchedulerInterface):
             if request.request_id not in self.finished_recving_kv_req_ids:
                 return False
             self._update_waiting_for_remote_kv(request)
+            if self.shadow_prefill is not None and request.shadow.loading:
+                self.shadow_prefill.log("reload_done", request)
             if request.num_preemptions:
                 request.status = RequestStatus.PREEMPTED
             else:

@@ -570,6 +570,24 @@ class SingleTypeKVCacheManager(ABC):
         self._partial_hit_reqs.pop(request_id, None)
         return req_blocks
 
+    def free_tail_blocks(self, request_id: str, num_blocks_to_keep: int) -> None:
+        """
+        Free the blocks of the request past the first `num_blocks_to_keep`,
+        which must all be full. The request keeps the others.
+
+        Args:
+            request_id: The request ID.
+            num_blocks_to_keep: The number of leading blocks to keep.
+        """
+        req_blocks = self.req_to_blocks[request_id]
+        tail = req_blocks[num_blocks_to_keep:]
+        del req_blocks[num_blocks_to_keep:]
+        # Blocks allocated in their place must be cached again.
+        self.num_cached_block[request_id] = min(
+            self.num_cached_block[request_id], num_blocks_to_keep
+        )
+        self.block_pool.free_blocks(reversed(tail))
+
     def free(self, request_id: str) -> None:
         """
         Free the blocks for the request.

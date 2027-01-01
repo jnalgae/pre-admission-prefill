@@ -1186,6 +1186,18 @@ class OffloadingConnectorScheduler:
             self._chunks_being_loaded.update(keys_to_load)
         req_status.partial_tail_boundary = None
 
+    def on_tail_blocks_freed(self, request: Request) -> None:
+        """Called within schedule() when a request gave back tail blocks but
+        keeps the others. As after a preemption, its in-flight stores complete
+        before this step may overwrite those blocks, and its block list starts
+        over: its next scheduler output carries all of its blocks."""
+        req_status = self._req_status[request.request_id]
+        for group_state in req_status.group_states:
+            group_state.block_ids.clear()
+        for job_id in req_status.transfer_jobs:
+            assert self._jobs[job_id].is_store
+        self._current_batch_jobs_to_flush.update(req_status.transfer_jobs)
+
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """
         Update request states from the Scheduler's output.

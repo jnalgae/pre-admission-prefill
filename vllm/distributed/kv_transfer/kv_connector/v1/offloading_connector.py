@@ -171,10 +171,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         """How far past ``num_computed_tokens`` a load may reach, if bounded.
 
         Bounded by the deepest prefix the groups this connector does not
-        offload already hold, since nothing refills them beyond it.
+        offload already hold, since nothing refills them beyond it, and by
+        the scheduler when it looks for a piece that fits its spare blocks.
         """
+        cap = request.shadow.load_cap
         if not self._bounding_group_ids:
-            return None
+            return cap
         assert self._kv_cache_manager is not None
         coordinator = self._kv_cache_manager.coordinator
         assert isinstance(coordinator, HybridKVCacheCoordinator)
@@ -182,7 +184,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             request.block_hashes, request.num_tokens - 1
         )
         bound = min(per_group_hits[group_id] for group_id in self._bounding_group_ids)
-        return max(0, bound - num_computed_tokens)
+        bound = max(0, bound - num_computed_tokens)
+        return bound if cap is None else min(bound, cap)
+
+    def on_tail_blocks_freed(self, request: "Request") -> None:
+        """`request` gave back tail blocks but was not preempted."""
+        self.scheduler.on_tail_blocks_freed(request)
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int

@@ -56,6 +56,31 @@ class StreamingUpdate:
         )
 
 
+@dataclass
+class ShadowState:
+    """State of a request in shadow prefill (see sched/shadow_prefill.py)."""
+
+    # Position in arrival order.
+    arrival_index: int = 0
+    # time.monotonic() in the scheduler when its first output token came.
+    first_token_time: float | None = None
+    # It gave blocks back to a running request: since it was last admitted, and
+    # at any time.
+    gave_way: bool = False
+    ever_gave_way: bool = False
+    # The scheduler's release count when it gave way, until it grows again.
+    release_mark: int | None = None
+    # It loads KV before admission, or waits while holding what it loaded.
+    loading: bool = False
+    # The most tokens the connector may match, during a lookup for a piece.
+    load_cap: int | None = None
+    # It gave back tail blocks while running, so its next output must replace
+    # the worker's block list.
+    resend_blocks: bool = False
+    # Another request was already admitted past it.
+    backfilled: bool = False
+
+
 class Request:
     def __init__(
         self,
@@ -208,6 +233,8 @@ class Request:
 
         # The number of times this request has been preempted by the scheduler.
         self.num_preemptions = 0
+
+        self.shadow = ShadowState()
 
         self.prefill_stats: PrefillStats | None = PrefillStats()
 

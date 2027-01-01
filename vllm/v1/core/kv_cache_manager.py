@@ -610,6 +610,17 @@ class KVCacheManager:
         """
         self.coordinator.free(request.request_id)
 
+    def free_tail_blocks(self, request: Request, num_blocks_to_keep: int) -> None:
+        """Free the request's blocks past the first `num_blocks_to_keep`, tail
+        first, as `free` does. Single KV cache group only.
+
+        Args:
+            request: The request, which keeps its leading blocks.
+            num_blocks_to_keep: The number of leading (full) blocks to keep.
+        """
+        [manager] = self.coordinator.single_type_managers
+        manager.free_tail_blocks(request.request_id, num_blocks_to_keep)
+
     def remove_skipped_blocks(
         self,
         request_id: str,
