@@ -235,6 +235,9 @@ class Request:
         self.num_preemptions = 0
 
         self.shadow = ShadowState()
+        # Position in arrival order, set for preemptive backfill only (see
+        # sched/preemptive_backfill.py).
+        self.arrival_index = 0
 
         self.prefill_stats: PrefillStats | None = PrefillStats()
 

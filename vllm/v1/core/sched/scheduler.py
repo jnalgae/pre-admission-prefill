@@ -48,6 +48,7 @@ from vllm.v1.core.sched.output import (
     ScheduledEncoderInputStats,
     SchedulerOutput,
 )
+from vllm.v1.core.sched.preemptive_backfill import PreemptiveBackfill
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -81,6 +82,8 @@ logger = init_logger(__name__)
 class Scheduler(SchedulerInterface):
     # Set if VLLM_RESEARCH_SHADOW=1.
     shadow_prefill: ShadowPrefill | None = None
+    # Set if VLLM_RESEARCH_PREEMPTIVE_BACKFILL=1.
+    preemptive_backfill: PreemptiveBackfill | None = None
 
     def __init__(
         self,
@@ -338,6 +341,8 @@ class Scheduler(SchedulerInterface):
         )
         if os.environ.get("VLLM_RESEARCH_SHADOW") == "1":
             self.shadow_prefill = ShadowPrefill(self)
+        if os.environ.get("VLLM_RESEARCH_PREEMPTIVE_BACKFILL") == "1":
+            self.preemptive_backfill = PreemptiveBackfill(self)
         self._preemption_log_path = os.environ.get("VLLM_PREEMPTION_LOG")
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
@@ -618,6 +623,7 @@ class Scheduler(SchedulerInterface):
         shadow_prefill = self.shadow_prefill
         if shadow_prefill is not None:
             shadow_prefill.begin_step()
+        preemptive_backfill = self.preemptive_backfill
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -778,6 +784,8 @@ class Scheduler(SchedulerInterface):
                             self.running,
                             key=lambda r: (r.priority, r.arrival_time),
                         )
+                    elif preemptive_backfill is not None:
+                        preempted_req = preemptive_backfill.latest_arrival()
                     else:
                         preempted_req = self.running[-1]
 
@@ -908,6 +916,8 @@ class Scheduler(SchedulerInterface):
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             if shadow_prefill is not None:
                 shadow_prefill.begin_admission()
+            if preemptive_backfill is not None:
+                preemptive_backfill.begin_admission()
             step_skipped_waiting = create_request_queue(self.policy)
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
@@ -949,6 +959,12 @@ class Scheduler(SchedulerInterface):
 
                 if shadow_prefill is not None and not shadow_prefill.may_try(request):
                     break
+                if preemptive_backfill is not None:
+                    if preemptive_backfill.was_revoked(request):
+                        self._step_past(request_queue, step_skipped_waiting)
+                        continue
+                    if preemptive_backfill.must_wait(request):
+                        break
 
                 if (
                     request.num_stale_output_tokens > 0
@@ -1275,6 +1291,31 @@ class Scheduler(SchedulerInterface):
                     num_external_computed_tokens = early_start.num_external_tokens
                     connector_prefix_cache_hits = num_external_computed_tokens
 
+                if new_blocks is None and preemptive_backfill is not None:
+                    new_blocks, undone = preemptive_backfill.revoke_and_allocate(
+                        request,
+                        num_new_tokens,
+                        scheduled_timestamp,
+                        scheduled_new_reqs + scheduled_resumed_reqs,
+                        scheduled_running_reqs,
+                        num_scheduled_tokens,
+                        req_to_new_blocks,
+                        scheduled_spec_decode_tokens,
+                        scheduled_encoder_inputs,
+                        alloc_kwargs=dict(
+                            num_lookahead_tokens=effective_lookahead_tokens,
+                            delay_cache_blocks=load_kv_async,
+                            full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                            **cache_hits,
+                        ),
+                    )
+                    token_budget += undone.num_tokens
+                    input_budget += (
+                        undone.num_tokens + undone.num_requests * draft_slots
+                    )
+                    encoder_compute_budget += undone.num_encoder_embeds
+                    new_encoder_compute_budget += undone.num_encoder_embeds
+
                 if new_blocks is None:
                     # The request cannot be scheduled.
 
@@ -1285,6 +1326,9 @@ class Scheduler(SchedulerInterface):
                     if shadow_prefill is not None and shadow_prefill.hold_blocked_head(
                         request
                     ):
+                        self._step_past(request_queue, step_skipped_waiting)
+                        continue
+                    if preemptive_backfill is not None:
                         self._step_past(request_queue, step_skipped_waiting)
                         continue
                     break
@@ -1318,6 +1362,8 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.pop_request()
                 if shadow_prefill is not None:
                     shadow_prefill.on_allocated(request)
+                if preemptive_backfill is not None:
+                    preemptive_backfill.on_allocated(request)
                 if load_kv_async:
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
@@ -1707,7 +1753,10 @@ class Scheduler(SchedulerInterface):
                 request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
         # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
+        if self.preemptive_backfill is not None:
+            self.preemptive_backfill.requeue(request)
+        else:
+            self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
@@ -2681,6 +2730,8 @@ class Scheduler(SchedulerInterface):
                 request.streaming_queue = deque()
             if self.shadow_prefill is not None:
                 self.shadow_prefill.on_add(request)
+            if self.preemptive_backfill is not None:
+                self.preemptive_backfill.on_add(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
