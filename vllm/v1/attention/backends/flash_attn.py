@@ -4,6 +4,7 @@
 
 import copy
 import functools
+import os
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -493,6 +494,11 @@ class FlashAttentionMetadata:
 
     causal: bool | torch.Tensor = True
 
+    # With VLLM_RESEARCH_FA2_SPLIT_DECODE, a batch that mixes decode and prefill
+    # rows runs FA2 once per part, so that the decode rows keep FA2's
+    # max_seqlen_q == 1 path. None: a single call.
+    batch_parts: "list[_BatchPart] | None" = None
+
     # PrefixLM bidirectional range containing each scheduled query token.
     # Shape: (num_actual_tokens, 2) int32, absolute [start, end] bounds;
     # (-1, -1) for query tokens outside every multimodal range.
@@ -538,6 +544,73 @@ def _maybe_symmetrize_window(
     if window is not None and window[0] >= 0 and window[1] == 0 and non_causal:
         return (window[0], window[0])
     return window
+
+
+@dataclass
+class _BatchPart:
+    """The requests of one FA2 call of a split batch. Their token rows are the
+    range [tok_start, tok_end) or, if they are not adjacent, rows tok_idx."""
+
+    num_reqs: int
+    max_query_len: int
+    cu_seqlens_q: torch.Tensor
+    seq_lens: torch.Tensor
+    block_table: torch.Tensor
+    tok_start: int = 0
+    tok_end: int = 0
+    tok_idx: torch.Tensor | None = None
+
+
+def _split_decode_rows(
+    query_start_loc_cpu: torch.Tensor,
+    num_reqs: int,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    device: torch.device,
+) -> "list[_BatchPart] | None":
+    """Split a mixed batch into decode rows (query length 1) and the rest."""
+    qsl = query_start_loc_cpu[: num_reqs + 1].tolist()
+    qlens = [qsl[i + 1] - qsl[i] for i in range(num_reqs)]
+    dec = [i for i in range(num_reqs) if qlens[i] == 1]
+    rest = [i for i in range(num_reqs) if qlens[i] > 1]
+    if not dec or not rest:
+        return None
+    parts = []
+    for rows in (dec, rest):
+        lens = [qlens[i] for i in rows]
+        cu = [0]
+        for n in lens:
+            cu.append(cu[-1] + n)
+        cu_t = torch.tensor(cu, dtype=torch.int32).to(device, non_blocking=True)
+        if rows[-1] - rows[0] + 1 == len(rows):
+            a, b = rows[0], rows[-1] + 1
+            parts.append(
+                _BatchPart(
+                    num_reqs=len(rows),
+                    max_query_len=max(lens),
+                    cu_seqlens_q=cu_t,
+                    seq_lens=seq_lens[a:b],
+                    block_table=block_table[a:b],
+                    tok_start=qsl[a],
+                    tok_end=qsl[b],
+                )
+            )
+        else:
+            rows_t = torch.tensor(rows, dtype=torch.long).to(device, non_blocking=True)
+            tok = [t for i in rows for t in range(qsl[i], qsl[i + 1])]
+            parts.append(
+                _BatchPart(
+                    num_reqs=len(rows),
+                    max_query_len=max(lens),
+                    cu_seqlens_q=cu_t,
+                    seq_lens=seq_lens.index_select(0, rows_t),
+                    block_table=block_table.index_select(0, rows_t),
+                    tok_idx=torch.tensor(tok, dtype=torch.long).to(
+                        device, non_blocking=True
+                    ),
+                )
+            )
+    return parts
 
 
 class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
@@ -658,6 +731,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         )
         self.fa4_hd256 = fa_version == 4 and uses_fa4_hd256_kernel(
             self.headdim, head_size_v
+        )
+        # Not compatible with full CUDA graphs.
+        self.split_decode_rows = (
+            os.environ.get("VLLM_RESEARCH_FA2_SPLIT_DECODE") == "1" and fa_version == 2
         )
 
         if (
@@ -935,6 +1012,22 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             )
         scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
+        batch_parts = None
+        if (
+            self.split_decode_rows
+            and self.dcp_world_size <= 1
+            and max_query_len > 1
+            and not use_cascade
+            and not isinstance(causal, torch.Tensor)
+        ):
+            batch_parts = _split_decode_rows(
+                common_attn_metadata.query_start_loc_cpu,
+                num_reqs,
+                seq_lens,
+                block_table_tensor,
+                self.device,
+            )
+
         if isinstance(causal, torch.Tensor) and causal.dtype != torch.int32:
             causal = causal.to(torch.int32)
 
@@ -961,6 +1054,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             prefix_scheduler_metadata=prefix_scheduler_metadata,
             max_num_splits=max_num_splits,
             causal=causal,
+            batch_parts=batch_parts,
         )
 
         # Compute mm_prefix range tensor if the batch contains
@@ -1370,6 +1464,53 @@ class FlashAttentionImpl(AttentionImpl):
                     causal = not has_window
 
                 num_splits = attn_metadata.max_num_splits
+
+                batch_parts = attn_metadata.batch_parts
+                if (
+                    batch_parts is not None
+                    and self.vllm_flash_attn_version == 2
+                    and dynamic_causal is None
+                    and mm_mask_mod is None
+                    and rswa_mask_mod_fn is None
+                    and self.sinks is None
+                ):
+                    for part in batch_parts:
+                        if part.tok_idx is None:
+                            q_part = query[part.tok_start : part.tok_end]
+                            out_part = output[part.tok_start : part.tok_end]
+                        else:
+                            q_part = query.index_select(0, part.tok_idx)
+                            out_part = torch.empty_like(q_part)
+                        shape = (part.num_reqs, self.num_kv_heads)
+                        flash_attn_varlen_func(
+                            q=q_part,
+                            k=key_cache,
+                            v=value_cache,
+                            out=out_part,
+                            cu_seqlens_q=part.cu_seqlens_q,
+                            max_seqlen_q=part.max_query_len,
+                            seqused_k=part.seq_lens,
+                            max_seqlen_k=max_seqlen_k,
+                            softmax_scale=self.scale,
+                            causal=causal,
+                            alibi_slopes=self.alibi_slopes,
+                            window_size=sliding_window_size,
+                            block_table=part.block_table,
+                            softcap=self.logits_soft_cap,
+                            fa_version=self.vllm_flash_attn_version,
+                            q_descale=(
+                                layer._q_scale.expand(shape)
+                                if self.supports_quant_query_input
+                                else None
+                            ),
+                            k_descale=layer._k_scale.expand(shape),
+                            v_descale=layer._v_scale.expand(shape),
+                            num_splits=num_splits,
+                        )
+                        if part.tok_idx is not None:
+                            output.index_copy_(0, part.tok_idx, out_part)
+                    return output
+
                 if self.fa4_hd256:
                     # hd256 requires page-aligned lengths, exact-width block
                     # tables, and no SplitKV.
